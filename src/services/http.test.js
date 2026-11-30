@@ -163,6 +163,52 @@ describe('raceWithHedging', () => {
     expect(isAbortError(await promise.catch((e) => e))).toBe(true)
   })
 
+  it('lets a full answer beat an earlier weak one', async () => {
+    const value = await raceWithHedging(
+      [resolveAfter(1, []), resolveAfter(20, ['fountain'])],
+      {
+        hedgeDelayMs: 10000,
+        deadlineMs: 1000,
+        isWeak: (v) => v.length === 0,
+        weakGraceMs: 500,
+      },
+    )
+    expect(value).toEqual(['fountain'])
+  })
+
+  it('settles for the weak answer when nothing better comes in time', async () => {
+    const start = Date.now()
+    const value = await raceWithHedging(
+      [resolveAfter(1, []), () => new Promise(() => {})],
+      {
+        hedgeDelayMs: 10000,
+        deadlineMs: 2000,
+        isWeak: (v) => v.length === 0,
+        weakGraceMs: 30,
+      },
+    )
+    expect(value).toEqual([])
+    expect(Date.now() - start).toBeLessThan(1000)
+  })
+
+  it('prefers a weak answer to a failure', async () => {
+    const value = await raceWithHedging(
+      [
+        async () => {
+          throw new Error('down')
+        },
+        resolveAfter(1, []),
+      ],
+      {
+        hedgeDelayMs: 1,
+        deadlineMs: 1000,
+        isWeak: (v) => v.length === 0,
+        weakGraceMs: 500,
+      },
+    )
+    expect(value).toEqual([])
+  })
+
   it('gives up at the deadline instead of hanging forever', async () => {
     const err = await raceWithHedging([() => new Promise(() => {})], {
       hedgeDelayMs: 5,

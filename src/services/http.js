@@ -177,19 +177,37 @@ export async function fetchJson(
  * therefore costs `hedgeDelayMs`, not a full timeout, which is what makes the
  * search feel dependable when a provider is having a bad day.
  *
+ * Some successes are *weak* (`isWeak`): an empty answer, typically. A provider
+ * that is out of date or only covers part of the world answers "nothing here"
+ * fast and with a perfectly valid payload, and letting that win the race shows
+ * an empty map where the data exists. A weak answer is therefore kept as a
+ * fallback while the next provider is asked straight away. It is returned only
+ * if no full answer arrives within `weakGraceMs`, every provider has finished,
+ * or the deadline passes.
+ *
  * @template T
  * @param {Array<(signal: AbortSignal) => Promise<T>>} tasks - Ordered by preference.
  * @param {Object} [options]
  * @param {number} [options.hedgeDelayMs] - Delay before adding the next mirror.
  * @param {number} [options.deadlineMs] - Overall budget for all attempts.
  * @param {AbortSignal} [options.signal] - Caller cancellation.
- * @returns {Promise<T>} The first successful result.
+ * @param {(value: T) => boolean} [options.isWeak] - Marks an answer that should
+ *   only be used if nothing better arrives.
+ * @param {number} [options.weakGraceMs] - How long a weak answer waits for a
+ *   better one.
+ * @returns {Promise<T>} The first full result, else the first weak one.
  * @throws {Error} `AbortError` when cancelled, otherwise the last failure
  *   (or a `TimeoutError` if the overall deadline was hit first).
  */
 export function raceWithHedging(
   tasks,
-  { hedgeDelayMs = 3500, deadlineMs = 20000, signal } = {},
+  {
+    hedgeDelayMs = 3500,
+    deadlineMs = 20000,
+    signal,
+    isWeak = () => false,
+    weakGraceMs = 4000,
+  } = {},
 ) {
   return new Promise((resolve, reject) => {
     if (!tasks.length) {
@@ -205,16 +223,22 @@ export function raceWithHedging(
     const controllers = []
     let settled = false
     let started = 0
-    let failed = 0
+    /** Providers that have answered weakly or failed. */
+    let finished = 0
     /** @type {unknown} */
     let lastError
+    /** First weak answer, kept in case nothing better arrives. */
+    let fallback = /** @type {{ value: T }|null} */ (null)
     /** @type {ReturnType<typeof setTimeout>|null} */
     let hedgeTimer = null
+    /** @type {ReturnType<typeof setTimeout>|null} */
+    let graceTimer = null
 
     const finish = (fn, value) => {
       if (settled) return
       settled = true
       if (hedgeTimer) clearTimeout(hedgeTimer)
+      if (graceTimer) clearTimeout(graceTimer)
       clearTimeout(deadlineTimer)
       unsubscribe()
       controllers.forEach((c) => c.abort())
@@ -227,6 +251,23 @@ export function raceWithHedging(
       hedgeTimer = setTimeout(startNext, hedgeDelayMs)
     }
 
+    /** Settle with the weak answer if there is one, else with `err`. */
+    const giveUp = (err) => {
+      if (fallback) finish(resolve, fallback.value)
+      else finish(reject, err)
+    }
+
+    /** A provider is out of the race without a full answer: try the next. */
+    const onProviderDone = () => {
+      finished += 1
+      if (finished >= tasks.length) {
+        giveUp(lastError)
+      } else {
+        startNext()
+        scheduleHedge()
+      }
+    }
+
     function startNext() {
       if (settled || started >= tasks.length) return
       const index = started++
@@ -236,7 +277,21 @@ export function raceWithHedging(
       Promise.resolve()
         .then(() => tasks[index](controller.signal))
         .then(
-          (value) => finish(resolve, value),
+          (value) => {
+            if (settled) return
+            if (!isWeak(value)) {
+              finish(resolve, value)
+              return
+            }
+            if (!fallback) {
+              fallback = { value }
+              graceTimer = setTimeout(
+                () => finish(resolve, value),
+                weakGraceMs,
+              )
+            }
+            onProviderDone()
+          },
           (err) => {
             // An abort we triggered ourselves (a sibling already won, or the
             // caller cancelled) is not a provider failure.
@@ -246,13 +301,7 @@ export function raceWithHedging(
               return
             }
             lastError = err
-            failed += 1
-            if (failed >= tasks.length) {
-              finish(reject, lastError)
-            } else {
-              startNext()
-              scheduleHedge()
-            }
+            onProviderDone()
           },
         )
 
@@ -260,7 +309,7 @@ export function raceWithHedging(
     }
 
     const deadlineTimer = setTimeout(
-      () => finish(reject, lastError ?? timeoutError()),
+      () => giveUp(lastError ?? timeoutError()),
       deadlineMs,
     )
     const unsubscribe = onAbortSignal(signal, () =>

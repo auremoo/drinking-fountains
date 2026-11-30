@@ -28,6 +28,7 @@
 import { fetchJson, raceWithHedging, HttpError } from './http.js'
 import {
   bboxCenter,
+  bboxContains,
   bboxKey,
   isValidLatLng,
   normalizeBbox,
@@ -36,27 +37,60 @@ import {
 import { distanceMeters } from '../utils/distance.js'
 
 /**
- * Public Overpass endpoints, in order of preference. They are queried with a
- * stagger rather than strictly one after another, so this order only decides
- * who gets a head start.
+ * Planet-wide public Overpass instances, in order of preference. They are
+ * queried with a stagger rather than strictly one after another, so this order
+ * only decides who gets a head start.
  *
- * **Every entry must cover the whole planet.** The race keeps the first valid
- * answer, and a regional instance answers a query outside its region with a
- * perfectly valid, fast, *empty* result. `overpass.osm.ch` (Switzerland only)
- * used to sit here: whenever the main mirror was slow it won the race and the
- * app reported "0 fountains" everywhere else — then cached that for minutes.
+ * - `overpass-api.de` is the reference instance, but by its operators' own
+ *   account it is overloaded and an app's traffic is counted across all its
+ *   users, so it is not asked first where a lighter alternative exists.
+ * - `maps.mail.ru` (VK Maps) announces no request limits.
  *
- * `overpass.private.coffee` is the current name of the former
- * `overpass.kumi.systems`; the new host is used directly so the POST is not
- * subject to a cross-origin redirect.
+ * Removed, after testing on 2026-11-30: `overpass.osm.ch` (Switzerland only: it
+ * answered "0 fountains" everywhere else, fast) and `overpass.private.coffee`
+ * (formerly `overpass.kumi.systems`: 502s and 40 s timeouts).
  *
  * @see https://wiki.openstreetmap.org/wiki/Overpass_API#Public_Overpass_API_instances
  * @type {string[]}
  */
-export const ENDPOINTS = [
+export const GLOBAL_ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
-  'https://overpass.private.coffee/api/interpreter',
+  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
 ]
+
+/**
+ * Regional instances, asked first when the search area lies inside their
+ * region. They are small and quiet, so much faster than the global ones (about
+ * 2 s against 9 s or more in testing), and they take load off them.
+ *
+ * Each `bbox` is a conservative rectangle well inside the instance's coverage,
+ * deliberately kept off North Africa and Greenland. Should it still be wrong at
+ * the edges, an empty regional answer is only a fallback (see
+ * {@link fetchFountains}), so a global instance gets the last word.
+ *
+ * @type {{ name: string, bbox: [number, number, number, number], endpoint: string }[]}
+ */
+export const REGIONAL_ENDPOINTS = [
+  {
+    // Geofabrik's Europe extract, refreshed nightly. Free, no key, CORS
+    // enabled; asks clients to stay under 4 parallel queries per IP.
+    name: 'Europe',
+    bbox: [37.5, -25, 71.5, 30],
+    endpoint: 'https://ovp.dresel.systems/api/interpreter',
+  },
+]
+
+/**
+ * The instances to ask for a given area, best first: the regional ones that
+ * cover it entirely, then the global ones.
+ *
+ * @param {[number, number, number, number]} box - Normalized bbox.
+ * @returns {string[]}
+ */
+export function endpointsFor(box) {
+  const regional = REGIONAL_ENDPOINTS.filter((r) => bboxContains(r.bbox, box))
+  return [...regional.map((r) => r.endpoint), ...GLOBAL_ENDPOINTS]
+}
 
 /**
  * How long to wait for a mirror before *also* trying the next one. Overpass
@@ -70,6 +104,12 @@ const HEDGE_DELAY_MS = 3500
  * clear failure instead of leaving a spinner running forever.
  */
 const DEADLINE_MS = 20000
+
+/**
+ * How long an empty answer waits for another instance to find something before
+ * it is accepted. Only areas with genuinely no fountains pay this.
+ */
+const EMPTY_ANSWER_GRACE_MS = 4000
 
 /** Per-mirror request budget. Generous: a slow answer still beats no answer. */
 const ENDPOINT_TIMEOUT_MS = 15000
@@ -313,7 +353,7 @@ export async function fetchFountains(bbox, { signal, force = false } = {}) {
   const center = bboxCenter(box)
 
   const json = await raceWithHedging(
-    ENDPOINTS.map((endpoint) => async (mirrorSignal) => {
+    endpointsFor(box).map((endpoint) => async (mirrorSignal) => {
       const payload = await fetchJson(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -335,7 +375,16 @@ export async function fetchFountains(bbox, { signal, force = false } = {}) {
       }
       return payload
     }),
-    { hedgeDelayMs: HEDGE_DELAY_MS, deadlineMs: DEADLINE_MS, signal },
+    {
+      hedgeDelayMs: HEDGE_DELAY_MS,
+      deadlineMs: DEADLINE_MS,
+      signal,
+      // "No fountains here" is only believed once no other instance has
+      // contradicted it for a moment: a regional or lagging instance answers
+      // that quickly and validly for an area it does not actually cover.
+      isWeak: (payload) => payload.elements.length === 0,
+      weakGraceMs: EMPTY_ANSWER_GRACE_MS,
+    },
   )
 
   const { fountains, truncated } = parseElements(json, center)

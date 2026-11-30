@@ -3,8 +3,9 @@ import {
   buildQuery,
   clearFountainCache,
   describeFailure,
-  ENDPOINTS,
+  endpointsFor,
   fetchFountains,
+  GLOBAL_ENDPOINTS,
   MAX_FOUNTAINS,
   normalize,
   parseElements,
@@ -13,6 +14,8 @@ import { HttpError, timeoutError } from './http.js'
 
 const PARIS_BBOX = [48.85, 2.34, 48.86, 2.35]
 const CENTER = { lat: 48.855, lng: 2.345 }
+/** Mirrors asked for {@link PARIS_BBOX}, best first. */
+const ENDPOINTS = endpointsFor(PARIS_BBOX)
 
 function response(body, { ok = true, status = 200 } = {}) {
   return {
@@ -46,6 +49,31 @@ describe('buildQuery', () => {
     expect(query).toMatch(/\[maxsize:\d+\]/)
     // Already selected by the two node clauses.
     expect(query).not.toContain('water_tap')
+  })
+})
+
+describe('endpointsFor', () => {
+  it('asks the regional instance first inside its region', () => {
+    const lyon = [45.72, 4.9, 45.75, 4.94]
+    const endpoints = endpointsFor(lyon)
+    expect(endpoints[0]).toContain('dresel')
+    expect(endpoints.slice(1)).toEqual(GLOBAL_ENDPOINTS)
+  })
+
+  it('only asks planet-wide instances elsewhere', () => {
+    const newYork = [40.7, -74.02, 40.72, -74.0]
+    expect(endpointsFor(newYork)).toEqual(GLOBAL_ENDPOINTS)
+  })
+
+  it('keeps the regional instance off areas reaching outside its region', () => {
+    const tunis = [36.78, 10.15, 36.82, 10.2]
+    expect(endpointsFor(tunis)).toEqual(GLOBAL_ENDPOINTS)
+  })
+
+  it('never includes a region-only instance among the global ones', () => {
+    for (const url of GLOBAL_ENDPOINTS) {
+      expect(url).not.toMatch(/osm\.ch|dresel/)
+    }
   })
 })
 
@@ -164,6 +192,27 @@ describe('fetchFountains', () => {
 
     const result = await fetchFountains(PARIS_BBOX)
     expect(result.fountains).toHaveLength(1)
+  })
+
+  it('does not let a fast empty answer hide fountains another mirror has', async () => {
+    const fetchMock = vi.fn(async (url) => {
+      if (url === ENDPOINTS[0]) return response({ elements: [] })
+      return response({ elements: [{ type: 'node', id: 4, lat: 48.85, lon: 2.34 }] })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const result = await fetchFountains(PARIS_BBOX)
+    expect(result.fountains).toHaveLength(1)
+    expect(fetchMock.mock.calls.length).toBeGreaterThan(1)
+  })
+
+  it('reports an empty area once every mirror agrees', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => response({ elements: [] })),
+    )
+    const result = await fetchFountains(PARIS_BBOX)
+    expect(result.fountains).toEqual([])
   })
 
   it('reuses a cached answer for the same view', async () => {
